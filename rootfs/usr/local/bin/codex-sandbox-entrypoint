@@ -26,17 +26,26 @@ export WORKSPACE_DIR BROWSER_USER_DATA_DIR BROWSER_DOWNLOAD_DIR CODEX_HOME
 mkdir -p "${RUNTIME_DIR}" /tmp/.X11-unix /etc/codex /etc/chromium/policies/managed
 chmod 1777 /tmp/.X11-unix
 
-install -d -o "${AGENT_UID}" -g "${AGENT_GID}" -m 0755 \
+# 兼容 virtiofs 等外部网络挂载卷（挂载点根目录可能拒绝 chmod/chown 返回 EOPNOTSUPP/EPERM）
+for _dir in \
   "${AGENT_HOME}" \
   "${WORKSPACE_DIR}" \
   "${WORKSPACE_DIR}/sessions" \
   "${BROWSER_DOWNLOAD_DIR}" \
   "$(dirname "${BROWSER_USER_DATA_DIR}")" \
-  "${BROWSER_USER_DATA_DIR}"
-install -d -o "${AGENT_UID}" -g "${AGENT_GID}" -m 0700 \
+  "${BROWSER_USER_DATA_DIR}"; do
+  mkdir -p "${_dir}"
+  chown "${AGENT_UID}:${AGENT_GID}" "${_dir}" 2>/dev/null || true
+  chmod 0755 "${_dir}" 2>/dev/null || true
+done
+for _dir in \
   "${CODEX_HOME}" \
   "${STATE_DIR}" \
-  "${RUNTIME_DIR}/nginx"
+  "${RUNTIME_DIR}/nginx"; do
+  mkdir -p "${_dir}"
+  chown "${AGENT_UID}:${AGENT_GID}" "${_dir}" 2>/dev/null || true
+  chmod 0700 "${_dir}" 2>/dev/null || true
+done
 
 # 保留 $CODEX_HOME/config.toml（Codex plugin/install 会把插件状态持久化在这里，绝不能覆盖）
 if [ ! -e "${CODEX_HOME}/config.toml" ]; then
