@@ -1,0 +1,11 @@
+{
+  "name": "codex-sandbox-smoke",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "smoke": "node smoke.mjs"
+  },
+  "dependencies": {
+    "ws": "8.18.3"
+  }
+}

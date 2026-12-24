@@ -1,0 +1,18 @@
+#!/usr/bin/env bash
+# 等待 Xvnc 创建并监听 X11 UNIX 套接字，最多等 30 秒。
+set -euo pipefail
+
+display_val="${DISPLAY:-:99}"
+display_num="${display_val#:}"
+display_num="${display_num%%.*}"
+sock_path="/tmp/.X11-unix/X${display_num}"
+
+for _ in $(seq 1 300); do
+  if [ -S "${sock_path}" ]; then
+    exit 0
+  fi
+  sleep 0.1
+done
+
+echo "[codex-sandbox] 等待 X 显示 ${display_val} (${sock_path}) 超时" >&2
+exit 1

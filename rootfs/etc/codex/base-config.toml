@@ -1,0 +1,33 @@
+# codex-sandbox 系统级默认配置 (/etc/codex/config.toml)
+# 用户与插件安装状态保存在 $CODEX_HOME/config.toml；会话级覆盖由调用方在 thread/start.config 传入。
+approval_policy = "never"
+sandbox_mode = "danger-full-access"
+web_search = "disabled"
+check_for_update_on_startup = false
+
+[features]
+memories = false
+apps = false
+remote_plugin = false
+recommended_plugins = false
+tool_suggest = false
+image_generation = false
+browser_use = false
+computer_use = false
+in_app_browser = false
+multi_agent_v2 = false
+standalone_web_search = false
+hooks = false
+plugin_hooks = false
+plugins = true
+default_mode_request_user_input = true
+goals = false
+
+[skills.bundled]
+enabled = false
+
+[analytics]
+enabled = false
+
+[agents]
+enabled = false

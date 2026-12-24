@@ -1,0 +1,44 @@
+#!/usr/bin/env bash
+# 等待本地有头 Chromium CDP 就绪后，启动 @playwright/mcp（Streamable HTTP: 127.0.0.1:8931/mcp）。
+set -euo pipefail
+
+cdp_port="${BROWSER_CDP_PORT:-9222}"
+mcp_port="${BROWSER_MCP_PORT:-8931}"
+output_dir="${BROWSER_DOWNLOAD_DIR:-/workspace/downloads}"
+caps="${BROWSER_MCP_CAPS:-vision,pdf}"
+
+mkdir -p "${output_dir}"
+
+ready="false"
+for _ in $(seq 1 150); do
+  if curl -fsS "http://127.0.0.1:${cdp_port}/json/version" >/dev/null 2>&1; then
+    ready="true"
+    break
+  fi
+  sleep 0.2
+done
+
+if [ "${ready}" != "true" ]; then
+  echo "[codex-sandbox] Chromium CDP (127.0.0.1:${cdp_port}) 未在 30 秒内就绪" >&2
+  exit 1
+fi
+
+args=(
+  --host 127.0.0.1
+  --port "${mcp_port}"
+  --cdp-endpoint "http://127.0.0.1:${cdp_port}"
+  --shared-browser-context
+  --ignore-roots
+  --output-dir "${output_dir}"
+)
+
+if [ -n "${caps}" ]; then
+  args+=(--caps "${caps}")
+fi
+
+if [ -n "${BROWSER_MCP_EXTRA_ARGS:-}" ]; then
+  # shellcheck disable=SC2206
+  args+=(${BROWSER_MCP_EXTRA_ARGS})
+fi
+
+exec /usr/local/bin/playwright-mcp "${args[@]}"

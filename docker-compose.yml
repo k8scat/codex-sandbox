@@ -1,0 +1,20 @@
+services:
+  sandbox:
+    build: .
+    image: codex-sandbox:dev
+    ports:
+      - "127.0.0.1:7788:7788"
+      - "127.0.0.1:49983:49983"
+    environment:
+      CODEX_WS_SECRET: ${CODEX_WS_SECRET:?请先 export CODEX_WS_SECRET（至少 32 字符随机密钥）}
+      CODEX_WS_ISSUER: ${CODEX_WS_ISSUER:-codex-sandbox}
+      CODEX_WS_AUDIENCE: ${CODEX_WS_AUDIENCE:-codex-sandbox}
+      BROWSER_URL_ALLOWLIST: ${BROWSER_URL_ALLOWLIST:-}
+      BROWSER_START_URL: ${BROWSER_START_URL:-about:blank}
+    volumes:
+      - sandbox-workspace:/workspace
+    shm_size: "1gb"
+    restart: unless-stopped
+
+volumes:
+  sandbox-workspace:

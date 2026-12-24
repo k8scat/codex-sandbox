@@ -1,0 +1,19 @@
+#!/usr/bin/env bash
+# agent-browser 包装器：未显式传入 --cdp 时自动连接容器内共享的有头 Chromium CDP (127.0.0.1:9222)，
+# 保证 CLI 调用与 Browser MCP 操作同一个浏览器会话与持久化 Profile。
+set -euo pipefail
+
+REAL="/opt/nodejs/bin/agent-browser-real"
+if [ ! -x "${REAL}" ]; then
+  echo "[codex-sandbox] 未找到 agent-browser-real 二进制" >&2
+  exit 1
+fi
+
+for arg in "$@"; do
+  if [ "${arg}" = "--cdp" ] || [[ "${arg}" == --cdp=* ]]; then
+    exec "${REAL}" "$@"
+  fi
+done
+
+export AGENT_BROWSER_CDP="${AGENT_BROWSER_CDP:-${BROWSER_CDP_PORT:-9222}}"
+exec "${REAL}" --cdp "${AGENT_BROWSER_CDP}" "$@"

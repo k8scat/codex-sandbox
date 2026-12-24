@@ -1,0 +1,23 @@
+#!/usr/bin/env bash
+# 容器健康检查：核验 envd、codex-app-server (/readyz)，以及启用时的有头 Chromium CDP 与 Browser MCP。
+set -euo pipefail
+
+is_true() {
+  case "${1:-}" in
+    true|TRUE|1|yes|YES) return 0 ;;
+    *) return 1 ;;
+  esac
+}
+
+if is_true "${ENVD_ENABLED:-true}"; then
+  curl -fsS -o /dev/null "http://127.0.0.1:${ENVD_PORT:-49983}/health"
+fi
+
+curl -fsS -o /dev/null "http://127.0.0.1:${CODEX_PORT:-7788}/readyz"
+
+if is_true "${BROWSER_ENABLED:-true}"; then
+  curl -fsS -o /dev/null "http://127.0.0.1:${BROWSER_CDP_PORT:-9222}/json/version"
+  if is_true "${BROWSER_MCP_ENABLED:-true}"; then
+    nc -z 127.0.0.1 "${BROWSER_MCP_PORT:-8931}"
+  fi
+fi

@@ -1,0 +1,193 @@
+#!/usr/bin/env bash
+# 启动前准备：目录与权限初始化、主目录别名软链、密钥落盘与环境变量清理、Chromium 企业策略、Codex 系统配置渲染，随后交由 supervisord 托管。
+set -euo pipefail
+
+AGENT_USER="sandbox"
+AGENT_UID=1000
+AGENT_GID=1000
+AGENT_HOME="/home/${AGENT_USER}"
+STATE_DIR="${AGENT_HOME}/.codex-sandbox"
+CODEX_HOME="${CODEX_HOME:-${AGENT_HOME}/.codex}"
+RUNTIME_DIR="/tmp/codex-sandbox"
+
+WORKSPACE_DIR="${WORKSPACE_DIR:-/workspace}"
+BROWSER_USER_DATA_DIR="${BROWSER_USER_DATA_DIR:-${WORKSPACE_DIR}/.browser/profile}"
+BROWSER_DOWNLOAD_DIR="${BROWSER_DOWNLOAD_DIR:-${WORKSPACE_DIR}/downloads}"
+
+export CODEX_PORT="${CODEX_PORT:-${APP_SERVER_PORT:-7788}}"
+export ENVD_PORT="${ENVD_PORT:-49983}"
+export BROWSER_CDP_PORT="${BROWSER_CDP_PORT:-9222}"
+export BROWSER_MCP_PORT="${BROWSER_MCP_PORT:-8931}"
+export WORKSPACE_DIR BROWSER_USER_DATA_DIR BROWSER_DOWNLOAD_DIR CODEX_HOME
+
+mkdir -p "${RUNTIME_DIR}" /tmp/.X11-unix /etc/codex /etc/chromium/policies/managed
+chmod 1777 /tmp/.X11-unix
+
+install -d -o "${AGENT_UID}" -g "${AGENT_GID}" -m 0755 \
+  "${AGENT_HOME}" \
+  "${WORKSPACE_DIR}" \
+  "${WORKSPACE_DIR}/sessions" \
+  "${BROWSER_DOWNLOAD_DIR}" \
+  "$(dirname "${BROWSER_USER_DATA_DIR}")" \
+  "${BROWSER_USER_DATA_DIR}"
+install -d -o "${AGENT_UID}" -g "${AGENT_GID}" -m 0700 \
+  "${CODEX_HOME}" \
+  "${STATE_DIR}"
+
+# 保留 $CODEX_HOME/config.toml（Codex plugin/install 会把插件状态持久化在这里，绝不能覆盖）
+if [ ! -e "${CODEX_HOME}/config.toml" ]; then
+  install -o "${AGENT_UID}" -g "${AGENT_GID}" -m 0600 /dev/null "${CODEX_HOME}/config.toml"
+fi
+
+# ---- 可选主目录兼容软链（如 SANDBOX_HOME_ALIASES=/home/gem） ----
+if [ -n "${SANDBOX_HOME_ALIASES:-}" ]; then
+  IFS=',' read -ra home_aliases <<< "${SANDBOX_HOME_ALIASES}"
+  for raw_alias in "${home_aliases[@]}"; do
+    alias_path="$(printf '%s' "${raw_alias}" | xargs)"
+    [ -n "${alias_path}" ] || continue
+    if [[ "${alias_path}" != /* ]] || [ "${alias_path}" = "/" ] || [ "${alias_path}" = "${AGENT_HOME}" ]; then
+      echo "[codex-sandbox] SANDBOX_HOME_ALIASES 包含非法路径：${alias_path}" >&2
+      exit 64
+    fi
+    mkdir -p "$(dirname "${alias_path}")"
+    if [ ! -e "${alias_path}" ] && [ ! -L "${alias_path}" ]; then
+      ln -s "${AGENT_HOME}" "${alias_path}"
+    fi
+  done
+fi
+
+# ---- WebSocket 鉴权共享密钥提取与环境擦除 ----
+secret_file="${STATE_DIR}/ws-secret"
+ws_secret="${CODEX_WS_SECRET:-${APP_SERVER_WS_SECRET:-}}"
+custom_secret_env="${CODEX_WS_SECRET_ENV:-}"
+if [ -n "${custom_secret_env}" ]; then
+  if ! [[ "${custom_secret_env}" =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]]; then
+    echo "[codex-sandbox] CODEX_WS_SECRET_ENV 不是合法环境变量名：${custom_secret_env}" >&2
+    exit 64
+  fi
+  if [ -z "${ws_secret}" ]; then
+    ws_secret="${!custom_secret_env:-}"
+  fi
+  unset "${custom_secret_env}" || true
+fi
+unset CODEX_WS_SECRET APP_SERVER_WS_SECRET || true
+
+if [ -n "${ws_secret}" ]; then
+  (
+    umask 077
+    printf '%s' "${ws_secret}" > "${secret_file}"
+  )
+  chown "${AGENT_UID}:${AGENT_GID}" "${secret_file}"
+fi
+unset ws_secret
+
+if [ "${CODEX_AUTH_DISABLED:-false}" = "true" ]; then
+  echo "[codex-sandbox] 警告：CODEX_AUTH_DISABLED=true，端口 ${CODEX_PORT} 上的 codex-app-server 未启用鉴权，仅限本机调试使用" >&2
+elif [ ! -s "${secret_file}" ]; then
+  echo "[codex-sandbox] 未提供 CODEX_WS_SECRET（或通过 CODEX_WS_SECRET_ENV 指定的密钥变量），拒绝无鉴权启动" >&2
+  exit 64
+fi
+
+# ---- 进程开关 ----
+to_bool() {
+  case "${1:-}" in
+    true|TRUE|1|yes|YES) printf 'true' ;;
+    *) printf 'false' ;;
+  esac
+}
+
+export AUTOSTART_ENVD="$(to_bool "${ENVD_ENABLED:-true}")"
+export AUTOSTART_BROWSER="$(to_bool "${BROWSER_ENABLED:-true}")"
+if [ "${AUTOSTART_BROWSER}" = "true" ] && [ "$(to_bool "${BROWSER_MCP_ENABLED:-true}")" = "true" ]; then
+  export AUTOSTART_BROWSER_MCP="true"
+else
+  export AUTOSTART_BROWSER_MCP="false"
+fi
+
+# ---- Chromium 企业策略与残留锁清理 ----
+python3 - <<'PY'
+import json, os
+
+download_dir = os.environ.get("BROWSER_DOWNLOAD_DIR", "/workspace/downloads")
+policy = {
+    "DefaultBrowserSettingEnabled": False,
+    "MetricsReportingEnabled": False,
+    "PasswordManagerEnabled": False,
+    "TranslateEnabled": False,
+    "BrowserSignin": 0,
+    "SyncDisabled": True,
+    "DownloadDirectory": download_dir,
+    "PromptForDownloadLocation": False,
+}
+block = [x.strip() for x in os.environ.get("BROWSER_URL_BLOCKLIST", "").split(",") if x.strip()]
+allow = [x.strip() for x in os.environ.get("BROWSER_URL_ALLOWLIST", "").split(",") if x.strip()]
+if allow:
+    policy["URLBlocklist"] = ["*"]
+    policy["URLAllowlist"] = allow + ["about:blank", "chrome://*"]
+elif block:
+    policy["URLBlocklist"] = block
+
+with open("/etc/chromium/policies/managed/codex-sandbox.json", "w", encoding="utf-8") as f:
+    json.dump(policy, f, ensure_ascii=False, indent=2)
+PY
+
+rm -f \
+  "${BROWSER_USER_DATA_DIR}/SingletonLock" \
+  "${BROWSER_USER_DATA_DIR}/SingletonSocket" \
+  "${BROWSER_USER_DATA_DIR}/SingletonCookie"
+
+# ---- 渲染 /etc/codex/config.toml（并通过 tomllib 语法校验） ----
+python3 - <<'PY'
+import json, os, pathlib, tomllib
+
+base = pathlib.Path("/etc/codex/base-config.toml").read_text(encoding="utf-8")
+header_lines = []
+
+model = os.environ.get("CODEX_MODEL", "").strip()
+provider = os.environ.get("CODEX_MODEL_PROVIDER", "").strip()
+provider_base_url = os.environ.get("CODEX_MODEL_PROVIDER_BASE_URL", "").strip()
+provider_env_key = os.environ.get("CODEX_MODEL_PROVIDER_ENV_KEY", "").strip()
+
+if provider:
+    header_lines.append(f"model_provider = {json.dumps(provider)}")
+if model:
+    header_lines.append(f"model = {json.dumps(model)}")
+
+sections = []
+if header_lines:
+    sections.append("\n".join(header_lines))
+sections.append(base.strip())
+
+if provider and provider_base_url:
+    p_lines = [
+        f"[model_providers.{provider}]",
+        f"name = {json.dumps(provider)}",
+        f"base_url = {json.dumps(provider_base_url)}",
+        'wire_api = "responses"',
+    ]
+    if provider_env_key:
+        p_lines.append(f"env_key = {json.dumps(provider_env_key)}")
+    else:
+        p_lines.append("requires_openai_auth = false")
+    p_lines.append("supports_websockets = false")
+    sections.append("\n".join(p_lines))
+
+if os.environ.get("AUTOSTART_BROWSER_MCP") == "true":
+    mcp_port = int(os.environ.get("BROWSER_MCP_PORT", "8931"))
+    mcp_timeout = int(os.environ.get("BROWSER_MCP_TOOL_TIMEOUT_SEC", "120"))
+    sections.append(
+        "\n".join([
+            "[mcp_servers.browser]",
+            f'url = "http://127.0.0.1:{mcp_port}/mcp"',
+            f"tool_timeout_sec = {mcp_timeout}",
+        ])
+    )
+
+rendered = "\n\n".join(sections) + "\n"
+tomllib.loads(rendered)
+out = pathlib.Path("/etc/codex/config.toml")
+out.write_text(rendered, encoding="utf-8")
+out.chmod(0o644)
+PY
+
+exec /usr/bin/supervisord -n -c /etc/codex-sandbox/supervisord.conf

@@ -1,0 +1,25 @@
+#!/usr/bin/env bash
+# 启动 envd（49983）：在普通 Docker / Kubernetes 容器内自动加 -isnotfc 跳过 Firecracker MMDS 轮询；
+# 在 E2B / Firecracker / AGS 微虚机环境中可通过 ENVD_IS_FIRECRACKER=true 保持原生行为。
+set -euo pipefail
+
+args=(
+  -port "${ENVD_PORT:-49983}"
+)
+
+is_fc="${ENVD_IS_FIRECRACKER:-auto}"
+if [ "${is_fc}" = "false" ]; then
+  args+=(-isnotfc)
+elif [ "${is_fc}" = "auto" ]; then
+  # 普通容器存在 /.dockerenv 或 KUBERNETES_SERVICE_HOST；跳过 MMDS 169.254.169.254 超时轮询。
+  if [ -e /.dockerenv ] || [ -n "${KUBERNETES_SERVICE_HOST:-}" ]; then
+    args+=(-isnotfc)
+  fi
+fi
+
+if [ -n "${ENVD_EXTRA_ARGS:-}" ]; then
+  # shellcheck disable=SC2206
+  args+=(${ENVD_EXTRA_ARGS})
+fi
+
+exec /usr/bin/envd "${args[@]}"
