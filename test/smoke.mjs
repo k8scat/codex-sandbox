@@ -180,6 +180,25 @@ if (client) {
         assert.equal(out.exitCode, 0, `stderr=${out.stderr} stdout=${out.stdout}`);
         assert.match(out.stdout, /PY_OK/);
         assert.match(out.stdout, /NODE_OK/);
+
+        // 回归验证：Codex Agent 内置 shell 工具默认以登录态 `/bin/bash -lc` 执行命令，
+        // Debian /etc/profile 会重置 PATH；必须确保 login shell 与 /bin/sh 下 python3/pip 仍指向 /opt/venv 并可直接导入预装库。
+        const loginShellCheck = [
+          "set -euo pipefail",
+          'test "$(command -v python3)" = "/opt/venv/bin/python3"',
+          'test "$(command -v pip)" = "/opt/venv/bin/pip"',
+          "python3 -c 'import sys, numpy, pandas, openpyxl, xlsxwriter, xlrd, pptx, docx, pypdf, pdfplumber, pypdfium2, PIL, matplotlib, requests, httpx, bs4, lxml, yaml, playwright, markitdown; assert sys.prefix == \"/opt/venv\", sys.prefix; print(\"LOGIN_PY_OK\")'",
+          "/bin/sh -c 'python3 -c \"import sys, pandas, openpyxl; assert sys.prefix == \\\"/opt/venv\\\"; print(\\\"SH_PY_OK\\\")\"'",
+        ].join(" && ");
+        const loginOut = await client.call("command/exec", {
+          command: ["/bin/bash", "-lc", loginShellCheck],
+          cwd: "/workspace",
+          timeoutMs: 30000,
+          sandboxPolicy: { type: "dangerFullAccess" },
+        });
+        assert.equal(loginOut.exitCode, 0, `login shell stderr=${loginOut.stderr} stdout=${loginOut.stdout}`);
+        assert.match(loginOut.stdout, /LOGIN_PY_OK/);
+        assert.match(loginOut.stdout, /SH_PY_OK/);
       });
 
       await check("fs/writeFile 与 fs/readFile 读写 /workspace 与 /home/gem 路径正常", async () => {

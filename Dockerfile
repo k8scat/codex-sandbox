@@ -165,10 +165,17 @@ RUN set -eux; \
       pyyaml \
       playwright \
       markitdown; \
-    chmod -R a+rX /opt/venv
+    chown -R sandbox:sandbox /opt/venv; \
+    chmod -R a+rX /opt/venv; \
+    for bin in /opt/venv/bin/python /opt/venv/bin/python3 /opt/venv/bin/pip /opt/venv/bin/pip3 /opt/venv/bin/playwright /opt/venv/bin/markitdown; do \
+      if [ -x "${bin}" ]; then \
+        ln -sf "${bin}" "/usr/local/bin/$(basename "${bin}")"; \
+      fi; \
+    done
 
 COPY rootfs/ /
-RUN chmod 0755 /usr/local/bin/codex-sandbox-* /usr/local/bin/agent-browser
+RUN chmod 0755 /usr/local/bin/codex-sandbox-* /usr/local/bin/agent-browser \
+    && chmod 0644 /etc/profile.d/codex-sandbox-path.sh
 
 ENV DISPLAY=:99 \
     TZ=Asia/Shanghai \
