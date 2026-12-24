@@ -1,8 +1,8 @@
 # codex-sandbox
 
-面向云端 Agent 运行时的开源单容器沙箱镜像（`linux/amd64`）：内置 **`codex-app-server 0.179.0`**、**有头 Chromium + 默认挂载的 Playwright Browser MCP**、**Python / Node.js / CLI 工具链** 以及兼容 E2B / 腾讯云 AGS 的 **`envd`**。
+面向云端 Agent 运行时的开源单容器沙箱镜像（`linux/amd64`）：内置 **`codex-app-server 0.179.0`**、**有头 Chromium + 默认挂载的 Playwright Browser MCP**、**与 `aibrowser` 完全一致的 `:8080` VNC/noVNC 远程浏览器控制网关**、**Python / Node.js / CLI 工具链** 以及兼容 E2B / 腾讯云 AGS 的 **`envd`**。
 
-设计目标：**无需人工远程桌面查看**，去掉 noVNC、websockify、nginx、JupyterLab、code-server 等重型 UI 组件；容器对外只暴露 `codex-app-server`（`:7788` WebSocket）和 `envd`（`:49983` 沙箱管理探针），浏览器在容器内部通过 `Xvnc (:99) + openbox` 以真实有头模式运行并通过 Browser MCP 默认挂载给 Codex。
+设计目标：去掉 JupyterLab、code-server 等重型 IDE 组件；容器对外暴露 `codex-app-server`（`:7788` WebSocket）、受令牌鉴权保护的浏览器 VNC/CDP/状态控制面（`:8080`，可通过 `BROWSER_VNC_ENABLED=false` 关闭）和 `envd`（`:49983` 沙箱管理探针）。有头 Chromium 在容器内部运行于 `Xvnc (:99) + openbox`，同时供 Codex 内置 Browser MCP 自动化操作与远程 noVNC 人工接管共用同一个会话与持久化 Profile。
 
 预构建镜像（按 Git tag 发布）：
 
@@ -18,11 +18,15 @@
  │                                      ├─ 默认挂载 [mcp_servers.browser]
  │                                      │    └─► @playwright/mcp (127.0.0.1:8931/mcp)
  │                                      │          └─► Chromium CDP (127.0.0.1:9222)
- │                                      │                └─► Xvnc (:99) + openbox (仅容器内)
+ │                                      │                └─► Xvnc (:99) + openbox
  │                                      └─ commandExecution / fs/* / Plugins & Skills
  │                                           ├─ Python 3 + uv (/opt/venv) + 数据/文档库
  │                                           ├─ Node.js 22 LTS + playwright-core + agent-browser (--cdp 9222)
  │                                           └─ git / rg / fd / jq / ffmpeg / poppler / imagemagick / sqlite3
+ ├─ http://:8080 (Bearer/Cookie/?token) ► nginx 浏览器控制网关（与 aibrowser 兼容）
+ │                                           ├─ /vnc/ & /vnc/websockify ──► noVNC + websockify (:6080 -> Xvnc :5900)
+ │                                           ├─ /json* & /devtools/*    ──► Chromium CDP (:9222)
+ │                                           └─ /v1/{file,display,browser}/* ► browser-api (:18080)
  └─ http://:49983 (X-Access-Token) ──► envd v0.5.14 (/health · /init · /files)
 ```
 
@@ -112,6 +116,11 @@ docker run -d --name codex-sandbox-dev \
 | 变量 | 默认值 | 说明 |
 | --- | --- | --- |
 | `BROWSER_ENABLED` | `true` | 是否启动 `Xvnc`、`openbox` 与有头 Chromium |
+| `BROWSER_VNC_ENABLED` | `true` | 是否启动 `:8080` 浏览器远程控制网关（`noVNC` + `websockify` + `CDP` + `browser-api`） |
+| `BROWSER_GATEWAY_PORT` | `8080` | 浏览器远程控制网关监听端口 |
+| `BROWSER_GATEWAY_TOKEN` | 默认复用 `CODEX_WS_SECRET` | `:8080` 网关访问令牌（兼容 `AIBROWSER_TOKEN`，渲染进 `0600 root:root` nginx 配置后立即从环境变量擦除） |
+| `BROWSER_MAX_UPLOAD_SIZE` | `100m` | `:8080/v1/file/upload` 允许的最大上传大小 |
+| `BROWSER_RECORD_MAX_DURATION` | `600` | `:8080/v1/display/record` 单次 X11 录屏最大秒数 |
 | `BROWSER_MCP_ENABLED` | `true` | 是否启动 `@playwright/mcp` 并在 `/etc/codex/config.toml` 中默认挂载 `[mcp_servers.browser]` |
 | `BROWSER_MCP_PORT` | `8931` | `@playwright/mcp` 本地监听端口（仅绑定 `127.0.0.1`） |
 | `BROWSER_MCP_CAPS` | `vision,pdf` | 传给 `@playwright/mcp --caps` 的附加能力列表 |

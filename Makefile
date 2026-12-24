@@ -1,6 +1,7 @@
 IMAGE ?= codex-sandbox:dev
 NAME ?= codex-sandbox-smoke
 CODEX_PORT ?= 27788
+BROWSER_PORT ?= 28080
 ENVD_PORT ?= 29983
 BASE_DEBIAN_IMAGE ?= debian:trixie-slim
 APT_MIRROR ?=
@@ -29,6 +30,7 @@ smoke: build
 	start() { \
 	  docker run -d --platform linux/amd64 --name $(NAME) \
 	    -p 127.0.0.1:$(CODEX_PORT):7788 \
+	    -p 127.0.0.1:$(BROWSER_PORT):8080 \
 	    -p 127.0.0.1:$(ENVD_PORT):49983 \
 	    --shm-size=1g \
 	    -e CODEX_WS_SECRET_ENV=CUSTOM_HOST_WS_SECRET \
@@ -49,6 +51,8 @@ smoke: build
 	    (cd test && npm ci --no-audit --no-fund >/dev/null); \
 	    CODEX_URL="ws://127.0.0.1:$(CODEX_PORT)" \
 	    CODEX_HTTP_URL="http://127.0.0.1:$(CODEX_PORT)" \
+	    BROWSER_GATEWAY_URL="http://127.0.0.1:$(BROWSER_PORT)" \
+	    BROWSER_WS_URL="ws://127.0.0.1:$(BROWSER_PORT)" \
 	    ENVD_URL="http://127.0.0.1:$(ENVD_PORT)" \
 	    CODEX_WS_SECRET="$$secret" \
 	    EXPECT_PERSISTED="$$1" \
@@ -61,6 +65,8 @@ smoke: build
 	      -e NPM_CONFIG_REGISTRY="$(NPM_REGISTRY)" \
 	      -e CODEX_URL="ws://127.0.0.1:$(CODEX_PORT)" \
 	      -e CODEX_HTTP_URL="http://127.0.0.1:$(CODEX_PORT)" \
+	      -e BROWSER_GATEWAY_URL="http://127.0.0.1:$(BROWSER_PORT)" \
+	      -e BROWSER_WS_URL="ws://127.0.0.1:$(BROWSER_PORT)" \
 	      -e ENVD_URL="http://127.0.0.1:$(ENVD_PORT)" \
 	      -e CODEX_WS_SECRET="$$secret" \
 	      -e EXPECT_PERSISTED="$$1" \

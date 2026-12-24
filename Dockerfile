@@ -1,7 +1,7 @@
 # check=skip=SecretsUsedInArgOrEnv
-# codex-sandbox：单容器 Codex app-server (0.179.0) + 有头 Chromium + 默认挂载 Playwright Browser MCP + 工具链 + envd。
-# 对外只暴露 7788 (codex-app-server WebSocket) 与 49983 (envd)；
-# 9222 (Chromium CDP)、8931 (Playwright MCP)、5900 (Xvnc) 仅监听容器内 127.0.0.1，不暴露远程桌面。
+# codex-sandbox：单容器 Codex app-server (0.179.0) + 有头 Chromium + noVNC/VNC 远程控制网关 (与 aibrowser 一致) + 默认挂载 Playwright Browser MCP + 工具链 + envd。
+# 对外暴露 7788 (codex-app-server WebSocket)、8080 (noVNC / websockify / CDP / 浏览器控制面 nginx 鉴权网关) 与 49983 (envd)；
+# 9222 (Chromium CDP)、8931 (Playwright MCP)、18080 (browser-api)、6080 (websockify)、5900 (Xvnc) 仅监听容器内 127.0.0.1。
 
 ARG BASE_DEBIAN_IMAGE=debian:trixie-slim
 ARG ENVD_IMAGE=ccr.ccs.tencentyun.com/ags-image/envd:v0.5.14@sha256:339efc1a2186ae32b9cbe388c0069c33f9c844361d7dcbc830f4e9863d6e8e51
@@ -81,6 +81,7 @@ RUN set -eux; \
       python3 python3-venv python3-pip python3-dev \
       chromium ffmpeg imagemagick poppler-utils \
       tigervnc-standalone-server openbox xdotool xclip x11-utils \
+      novnc python3-websockify nginx \
       supervisor \
       fontconfig fonts-noto-cjk fonts-noto-color-emoji fonts-liberation fonts-dejavu-core; \
     if [ -n "${APT_MIRROR}" ]; then \
@@ -99,6 +100,7 @@ RUN set -eux; \
     useradd -m -u 1000 -g 1000 -s /bin/bash sandbox; \
     mkdir -p /workspace /etc/codex /etc/chromium/policies/managed /tmp/.X11-unix; \
     chmod 1777 /tmp/.X11-unix; \
+    rm -f /etc/nginx/sites-enabled/default; \
     chown -R sandbox:sandbox /workspace /home/sandbox /etc/chromium/policies/managed
 
 COPY --from=envd --chmod=0755 /usr/bin/envd /usr/bin/envd
@@ -191,6 +193,12 @@ ENV DISPLAY=:99 \
     ENVD_ENABLED=true \
     ENVD_PORT=49983 \
     BROWSER_ENABLED=true \
+    BROWSER_VNC_ENABLED=true \
+    BROWSER_GATEWAY_PORT=8080 \
+    BROWSER_VNC_WS_PORT=6080 \
+    BROWSER_API_PORT=18080 \
+    BROWSER_MAX_UPLOAD_SIZE=100m \
+    BROWSER_RECORD_MAX_DURATION=600 \
     BROWSER_MCP_ENABLED=true \
     BROWSER_MCP_PORT=8931 \
     BROWSER_MCP_CAPS=vision,pdf \
@@ -212,6 +220,6 @@ LABEL org.opencontainers.image.source="https://github.com/k8scat/codex-sandbox" 
 
 WORKDIR /workspace
 VOLUME ["/workspace"]
-EXPOSE 7788 49983
+EXPOSE 7788 8080 49983
 HEALTHCHECK --interval=15s --timeout=5s --start-period=25s --retries=3 CMD ["/usr/local/bin/codex-sandbox-healthcheck"]
 ENTRYPOINT ["/usr/bin/tini", "--", "/usr/local/bin/codex-sandbox-entrypoint"]

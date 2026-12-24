@@ -18,6 +18,9 @@ export CODEX_PORT="${CODEX_PORT:-${APP_SERVER_PORT:-7788}}"
 export ENVD_PORT="${ENVD_PORT:-49983}"
 export BROWSER_CDP_PORT="${BROWSER_CDP_PORT:-9222}"
 export BROWSER_MCP_PORT="${BROWSER_MCP_PORT:-8931}"
+export BROWSER_GATEWAY_PORT="${BROWSER_GATEWAY_PORT:-8080}"
+export BROWSER_VNC_WS_PORT="${BROWSER_VNC_WS_PORT:-6080}"
+export BROWSER_API_PORT="${BROWSER_API_PORT:-18080}"
 export WORKSPACE_DIR BROWSER_USER_DATA_DIR BROWSER_DOWNLOAD_DIR CODEX_HOME
 
 mkdir -p "${RUNTIME_DIR}" /tmp/.X11-unix /etc/codex /etc/chromium/policies/managed
@@ -32,7 +35,8 @@ install -d -o "${AGENT_UID}" -g "${AGENT_GID}" -m 0755 \
   "${BROWSER_USER_DATA_DIR}"
 install -d -o "${AGENT_UID}" -g "${AGENT_GID}" -m 0700 \
   "${CODEX_HOME}" \
-  "${STATE_DIR}"
+  "${STATE_DIR}" \
+  "${RUNTIME_DIR}/nginx"
 
 # 保留 $CODEX_HOME/config.toml（Codex plugin/install 会把插件状态持久化在这里，绝不能覆盖）
 if [ ! -e "${CODEX_HOME}/config.toml" ]; then
@@ -56,7 +60,7 @@ if [ -n "${SANDBOX_HOME_ALIASES:-}" ]; then
   done
 fi
 
-# ---- WebSocket 鉴权共享密钥提取与环境擦除 ----
+# ---- WebSocket 鉴权共享密钥与 8080 浏览器网关令牌提取及环境擦除 ----
 secret_file="${STATE_DIR}/ws-secret"
 ws_secret="${CODEX_WS_SECRET:-${APP_SERVER_WS_SECRET:-}}"
 custom_secret_env="${CODEX_WS_SECRET_ENV:-}"
@@ -70,7 +74,9 @@ if [ -n "${custom_secret_env}" ]; then
   fi
   unset "${custom_secret_env}" || true
 fi
-unset CODEX_WS_SECRET APP_SERVER_WS_SECRET || true
+
+browser_token="${BROWSER_GATEWAY_TOKEN:-${AIBROWSER_TOKEN:-}}"
+unset CODEX_WS_SECRET APP_SERVER_WS_SECRET BROWSER_GATEWAY_TOKEN AIBROWSER_TOKEN || true
 
 if [ -n "${ws_secret}" ]; then
   (
@@ -78,6 +84,9 @@ if [ -n "${ws_secret}" ]; then
     printf '%s' "${ws_secret}" > "${secret_file}"
   )
   chown "${AGENT_UID}:${AGENT_GID}" "${secret_file}"
+  if [ -z "${browser_token}" ]; then
+    browser_token="${ws_secret}"
+  fi
 fi
 unset ws_secret
 
@@ -103,6 +112,52 @@ if [ "${AUTOSTART_BROWSER}" = "true" ] && [ "$(to_bool "${BROWSER_MCP_ENABLED:-t
 else
   export AUTOSTART_BROWSER_MCP="false"
 fi
+if [ "${AUTOSTART_BROWSER}" = "true" ] && [ "$(to_bool "${BROWSER_VNC_ENABLED:-true}")" = "true" ]; then
+  export AUTOSTART_BROWSER_VNC="true"
+else
+  export AUTOSTART_BROWSER_VNC="false"
+fi
+
+# ---- 渲染 8080 浏览器网关 nginx.conf（与 aibrowser 兼容，配置文件 0600 由 nginx 启动读取，不落入环境变量） ----
+browser_auth_disabled="$(to_bool "${BROWSER_AUTH_DISABLED:-${AIBROWSER_AUTH_DISABLED:-${CODEX_AUTH_DISABLED:-false}}}")"
+deny_rule='"0000" 0;'
+if [ "${browser_auth_disabled}" = "true" ]; then
+  echo "[codex-sandbox] 警告：浏览器网关 8080 未启用鉴权，仅限本机调试使用" >&2
+  deny_rule=''
+  browser_token="${browser_token:-auth-disabled-placeholder}"
+elif [ "${AUTOSTART_BROWSER_VNC}" = "true" ]; then
+  if ! [[ "${browser_token}" =~ ^[A-Za-z0-9_-]{24,}$ ]]; then
+    echo "[codex-sandbox] 浏览器网关令牌无效（需至少 24 位字母、数字、_ 或 -）" >&2
+    exit 64
+  fi
+fi
+
+max_upload_size="${BROWSER_MAX_UPLOAD_SIZE:-${AIBROWSER_MAX_UPLOAD_SIZE:-100m}}"
+if ! [[ "${max_upload_size}" =~ ^[0-9]+[kKmMgG]?$ ]]; then
+  echo "[codex-sandbox] BROWSER_MAX_UPLOAD_SIZE 不合法（示例：100m、512m、1g）：${max_upload_size}" >&2
+  exit 64
+fi
+record_max_duration="${BROWSER_RECORD_MAX_DURATION:-${AIBROWSER_RECORD_MAX_DURATION:-600}}"
+if ! [[ "${record_max_duration}" =~ ^[1-9][0-9]*$ ]]; then
+  echo "[codex-sandbox] BROWSER_RECORD_MAX_DURATION 不合法（必须为正整数秒）：${record_max_duration}" >&2
+  exit 64
+fi
+
+(
+  umask 077
+  sed -e "s|__TOKEN__|${browser_token}|g" \
+      -e "s|__DENY_RULE__|${deny_rule}|g" \
+      -e "s|__MAX_UPLOAD_SIZE__|${max_upload_size}|g" \
+      -e "s|__GATEWAY_PORT__|${BROWSER_GATEWAY_PORT}|g" \
+      -e "s|__CDP_PORT__|${BROWSER_CDP_PORT}|g" \
+      -e "s|__VNC_WS_PORT__|${BROWSER_VNC_WS_PORT}|g" \
+      -e "s|__BROWSER_API_PORT__|${BROWSER_API_PORT}|g" \
+      /etc/codex-sandbox/nginx.conf.template > "${RUNTIME_DIR}/nginx/nginx.conf"
+)
+# nginx 配置以 root 启动 master（读取 0600 配置文件）并以 worker_processes=1 + user sandbox 运行，
+# 保持配置文件 0600 root:root，防止容器内 uid 1000 Agent 子进程通过读取 nginx.conf 还原共享密钥！
+chmod 0600 "${RUNTIME_DIR}/nginx/nginx.conf"
+unset browser_token deny_rule
 
 # ---- Chromium 企业策略与残留锁清理 ----
 python3 - <<'PY'

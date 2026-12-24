@@ -17,6 +17,9 @@ curl -fsS -o /dev/null "http://127.0.0.1:${CODEX_PORT:-7788}/readyz"
 
 if is_true "${BROWSER_ENABLED:-true}"; then
   curl -fsS -o /dev/null "http://127.0.0.1:${BROWSER_CDP_PORT:-9222}/json/version"
+  if is_true "${BROWSER_VNC_ENABLED:-true}"; then
+    curl -fsS -o /dev/null "http://127.0.0.1:${BROWSER_GATEWAY_PORT:-8080}/healthz"
+  fi
   if is_true "${BROWSER_MCP_ENABLED:-true}"; then
     nc -z 127.0.0.1 "${BROWSER_MCP_PORT:-8931}"
   fi

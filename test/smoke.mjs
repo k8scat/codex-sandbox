@@ -8,6 +8,8 @@ import WebSocket from "ws";
 
 const wsUrl = process.env.CODEX_URL || "ws://127.0.0.1:7788";
 const httpUrl = process.env.CODEX_HTTP_URL || "http://127.0.0.1:7788";
+const browserGatewayUrl = process.env.BROWSER_GATEWAY_URL || "http://127.0.0.1:8080";
+const browserWsUrl = process.env.BROWSER_WS_URL || "ws://127.0.0.1:8080";
 const envdUrl = process.env.ENVD_URL || "http://127.0.0.1:49983";
 const secret = process.env.CODEX_WS_SECRET;
 const issuer = process.env.CODEX_WS_ISSUER || "codex-sandbox";
@@ -128,6 +130,55 @@ await check("codex-app-server :7788/readyz 返回 200", async () => {
   assert.equal(res.status, 200);
 });
 
+await check("8080 浏览器 VNC 控制网关（兼容 aibrowser）：鉴权拦截、noVNC 静态页、websockify RFB 握手、CDP 与 /v1/browser/state", async () => {
+  const hRes = await fetch(`${browserGatewayUrl}/healthz`);
+  assert.equal(hRes.status, 200);
+
+  const unauthVnc = await fetch(`${browserGatewayUrl}/vnc/vnc.html`);
+  assert.equal(unauthVnc.status, 401);
+  const unauthCdp = await fetch(`${browserGatewayUrl}/json/version`);
+  assert.equal(unauthCdp.status, 401);
+
+  const authHeaders = { Authorization: `Bearer ${secret}` };
+  const vncRes = await fetch(`${browserGatewayUrl}/vnc/vnc.html`, { headers: authHeaders });
+  assert.equal(vncRes.status, 200);
+  assert.match(await vncRes.text(), /noVNC/i);
+
+  const cdpRes = await fetch(`${browserGatewayUrl}/json/version`, { headers: authHeaders });
+  assert.equal(cdpRes.status, 200);
+  const cdpJson = await cdpRes.json();
+  assert.match(cdpJson.webSocketDebuggerUrl || "", /\/devtools\/browser\//);
+
+  const stateRes = await fetch(`${browserGatewayUrl}/v1/browser/state`, { headers: authHeaders });
+  assert.equal(stateRes.status, 200);
+  const stateJson = await stateRes.json();
+  assert.equal(stateJson.success, true);
+
+  // 验证 websockify (/vnc/websockify) 真实返回 TigerVNC / Xvnc 的 RFB 003.008 协议头
+  const rfbBanner = await new Promise((resolve, reject) => {
+    const ws = new WebSocket(`${browserWsUrl}/vnc/websockify`, { headers: authHeaders });
+    const timer = setTimeout(() => {
+      ws.terminate();
+      reject(new Error("websockify RFB 握手超时"));
+    }, 8000);
+    ws.on("message", (data) => {
+      clearTimeout(timer);
+      const text = Buffer.from(data).toString("ascii");
+      ws.close();
+      resolve(text);
+    });
+    ws.on("unexpected-response", (_req, res) => {
+      clearTimeout(timer);
+      reject(new Error(`HTTP ${res.statusCode}`));
+    });
+    ws.on("error", (err) => {
+      clearTimeout(timer);
+      reject(err);
+    });
+  });
+  assert.match(rfbBanner, /^RFB 003\./, `unexpected RFB banner: ${rfbBanner}`);
+});
+
 await check("无 JWT 或错误签名连接 WebSocket 被拒绝", async () => {
   await assert.rejects(() => connectRpc(null), /HTTP 401|HTTP 403/);
   await assert.rejects(() => connectRpc(signJwt("wrong-secret-value-0000000000000000")), /HTTP 401|HTTP 403/);
@@ -158,6 +209,7 @@ if (client) {
           'test -L /home/gem && test "$(readlink -f /home/gem)" = "/home/sandbox"',
           'test -z "${CODEX_WS_SECRET:-}"',
           'test -z "${CUSTOM_HOST_WS_SECRET:-}"',
+          'test ! -r /tmp/codex-sandbox/nginx/nginx.conf',
           "python3 -c 'import numpy, pandas, openpyxl, xlsxwriter, xlrd, pptx, docx, pypdf, pdfplumber, pypdfium2, PIL, matplotlib, requests, httpx, bs4, lxml, yaml, playwright, markitdown; print(\"PY_OK\")'",
           "uv --version >/dev/null",
           "node -e 'require(\"playwright-core\"); console.log(\"NODE_OK\")'",
