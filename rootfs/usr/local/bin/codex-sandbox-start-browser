@@ -6,9 +6,10 @@ set -euo pipefail
 /usr/local/bin/codex-sandbox-wait-x
 
 profile_dir="${BROWSER_USER_DATA_DIR:-/workspace/.browser/profile}"
+cache_dir="${BROWSER_CACHE_DIR:-/tmp/codex-sandbox/chromium-cache}"
 cdp_port="${BROWSER_CDP_PORT:-9222}"
 
-mkdir -p "${profile_dir}"
+mkdir -p "${profile_dir}" "${cache_dir}"
 rm -f "${profile_dir}/SingletonLock" "${profile_dir}/SingletonSocket" "${profile_dir}/SingletonCookie"
 
 detect_user_agent() {
@@ -25,6 +26,7 @@ detect_user_agent() {
 
 args=(
   "--user-data-dir=${profile_dir}"
+  "--disk-cache-dir=${cache_dir}"
   "--remote-debugging-address=127.0.0.1"
   "--remote-debugging-port=${cdp_port}"
   "--no-first-run"

@@ -12,7 +12,10 @@ RUNTIME_DIR="/tmp/codex-sandbox"
 
 WORKSPACE_DIR="${WORKSPACE_DIR:-/workspace}"
 BROWSER_USER_DATA_DIR="${BROWSER_USER_DATA_DIR:-${WORKSPACE_DIR}/.browser/profile}"
+BROWSER_CACHE_DIR="${BROWSER_CACHE_DIR:-/tmp/codex-sandbox/chromium-cache}"
 BROWSER_DOWNLOAD_DIR="${BROWSER_DOWNLOAD_DIR:-${WORKSPACE_DIR}/downloads}"
+BROWSER_PERSIST_STATE_FILE="${BROWSER_PERSIST_STATE_FILE:-$(dirname "${BROWSER_USER_DATA_DIR}")/storage-state.json}"
+BROWSER_STATE_SYNC_INTERVAL_SEC="${BROWSER_STATE_SYNC_INTERVAL_SEC:-5}"
 
 export CODEX_PORT="${CODEX_PORT:-${APP_SERVER_PORT:-7788}}"
 export ENVD_PORT="${ENVD_PORT:-49983}"
@@ -21,7 +24,7 @@ export BROWSER_MCP_PORT="${BROWSER_MCP_PORT:-8931}"
 export BROWSER_GATEWAY_PORT="${BROWSER_GATEWAY_PORT:-8080}"
 export BROWSER_VNC_WS_PORT="${BROWSER_VNC_WS_PORT:-6080}"
 export BROWSER_API_PORT="${BROWSER_API_PORT:-18080}"
-export WORKSPACE_DIR BROWSER_USER_DATA_DIR BROWSER_DOWNLOAD_DIR CODEX_HOME
+export WORKSPACE_DIR BROWSER_USER_DATA_DIR BROWSER_CACHE_DIR BROWSER_DOWNLOAD_DIR BROWSER_PERSIST_STATE_FILE BROWSER_STATE_SYNC_INTERVAL_SEC CODEX_HOME
 
 mkdir -p "${RUNTIME_DIR}" /tmp/.X11-unix /etc/codex /etc/chromium/policies/managed
 chmod 1777 /tmp/.X11-unix
@@ -33,11 +36,14 @@ for _dir in \
   "${WORKSPACE_DIR}/sessions" \
   "${BROWSER_DOWNLOAD_DIR}" \
   "$(dirname "${BROWSER_USER_DATA_DIR}")" \
-  "${BROWSER_USER_DATA_DIR}"; do
+  "${BROWSER_USER_DATA_DIR}" \
+  "${BROWSER_CACHE_DIR}" \
+  "$(dirname "${BROWSER_PERSIST_STATE_FILE}")"; do
   mkdir -p "${_dir}"
   chown "${AGENT_UID}:${AGENT_GID}" "${_dir}" 2>/dev/null || true
   chmod 0755 "${_dir}" 2>/dev/null || true
 done
+chmod 0700 "$(dirname "${BROWSER_USER_DATA_DIR}")" "${BROWSER_USER_DATA_DIR}" "$(dirname "${BROWSER_PERSIST_STATE_FILE}")" 2>/dev/null || true
 for _dir in \
   "${CODEX_HOME}" \
   "${STATE_DIR}" \

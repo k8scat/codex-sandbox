@@ -360,17 +360,34 @@ if (client) {
           const navText = JSON.stringify(navRes.content || []);
           assert.match(navText, /CodexSandboxBrowserOK/, `页面快照未包含标题: ${navText}`);
 
-          // 验证 navigator.webdriver 为 false（反自动化特征生效）以及 agent-browser CLI 共享同一浏览器会话
+          // 验证 navigator.webdriver 为 false（反自动化特征生效）、写入 localStorage 并等待持久化守护刷盘，以及 agent-browser CLI 共享同一浏览器会话
           const evalRes = await client.call("mcpServer/tool/call", {
             threadId,
             server: "browser",
             tool: "browser_evaluate",
-            arguments: { function: "() => ({ webdriver: navigator.webdriver, cookie: document.cookie })" },
+            arguments: {
+              function:
+                "() => { localStorage.setItem('codex_ls_token', 'ls_persisted_ok'); return { webdriver: navigator.webdriver, cookie: document.cookie, ls: localStorage.getItem('codex_ls_token') }; }",
+            },
           });
           assert.notEqual(evalRes.isError, true, `browser_evaluate 失败: ${JSON.stringify(evalRes)}`);
           const evalText = JSON.stringify(evalRes.content || []);
           assert.match(evalText, /codex_persist=alive/, `未读取到 Cookie: ${evalText}`);
+          assert.match(evalText, /ls_persisted_ok/, `未写入 localStorage: ${evalText}`);
           assert.doesNotMatch(evalText, /"webdriver":\s*true/, `navigator.webdriver 不应为 true: ${evalText}`);
+
+          // 等待后台 PersistentStateSyncManager 周期热备份落盘到 /workspace/.browser/storage-state.json
+          const waitSync = await client.call("command/exec", {
+            command: [
+              "bash",
+              "-c",
+              "for _ in $(seq 1 50); do grep -q 'ls_persisted_ok' /workspace/.browser/storage-state.json 2>/dev/null && grep -q 'codex_persist' /workspace/.browser/storage-state.json 2>/dev/null && exit 0; sleep 0.2; done; exit 1",
+            ],
+            cwd: "/workspace",
+            timeoutMs: 15000,
+            sandboxPolicy: { type: "dangerFullAccess" },
+          });
+          assert.equal(waitSync.exitCode, 0, "等待持久化 storage-state.json 热备份刷盘超时");
 
           const cliCheck = await client.call("command/exec", {
             command: ["agent-browser", "cookies", "get"],
@@ -386,9 +403,31 @@ if (client) {
         }
       });
     } else {
-      await check("容器优雅重建后 /workspace 文件、Chromium Profile Cookie 与 Browser MCP 均完整保留", async () => {
+      await check("容器无信号强杀重建后 /workspace 文件、Chromium Profile Cookie、localStorage 与 Browser MCP 均完整恢复", async () => {
         const readBack = await client.call("fs/readFile", { path: "/workspace/sessions/smoke/marker.txt" });
         assert.equal(Buffer.from(readBack.dataBase64, "base64").toString("utf-8"), "codex-sandbox-persist-ok\n");
+
+        // 等待启动回补完成并校验 /v1/browser/state 中的 Cookie 与 localStorage
+        let restoredState = null;
+        for (let i = 0; i < 25; i++) {
+          const stateRes = await fetch(`${browserGatewayUrl}/v1/browser/state`, {
+            headers: { Authorization: `Bearer ${secret}` },
+          });
+          assert.equal(stateRes.status, 200);
+          const body = await stateRes.json();
+          const st = body.data || {};
+          const hasCookie = (st.cookies || []).some((c) => c.name === "codex_persist" && c.value === "alive");
+          const originEntry = (st.origins || []).find((o) => o.origin === "http://127.0.0.1:18999");
+          const hasLs =
+            originEntry &&
+            (originEntry.localStorage || []).some((kv) => kv.name === "codex_ls_token" && kv.value === "ls_persisted_ok");
+          if (hasCookie && hasLs) {
+            restoredState = st;
+            break;
+          }
+          await new Promise((r) => setTimeout(r, 300));
+        }
+        assert.ok(restoredState, "无信号强杀重建后未恢复完整的 Cookie 与 localStorage");
 
         const cookieCheck = await client.call("command/exec", {
           command: [

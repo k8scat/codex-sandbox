@@ -71,24 +71,35 @@ class DataDirGuard:
 
     PROTECTED_TOP_DIRS = ("downloads", "uploads", "recordings", "states", "profile")
 
-    def __init__(self, data_dir: str, profile_dir: str | None = None, downloads_dir: str | None = None) -> None:
+    def __init__(
+        self,
+        data_dir: str,
+        profile_dir: str | None = None,
+        downloads_dir: str | None = None,
+        persist_state_file: str | None = None,
+    ) -> None:
         self.root = os.path.realpath(data_dir)
         self.profile_dir = os.path.realpath(profile_dir) if profile_dir else os.path.join(self.root, ".browser", "profile")
         self.downloads_dir = os.path.realpath(downloads_dir) if downloads_dir else os.path.join(self.root, "downloads")
+        self.persist_state_file = os.path.realpath(persist_state_file) if persist_state_file else ""
         self.uploads_dir = os.path.join(self.root, "uploads")
         self.recordings_dir = os.path.join(self.root, "recordings")
         self.states_dir = os.path.join(self.root, "states")
-        self.origins_meta_file = os.path.join(self.states_dir, ".origins.json")
+        meta_base = os.path.dirname(self.persist_state_file) if self.persist_state_file else self.states_dir
+        self.origins_meta_file = os.path.join(meta_base, ".origins.json")
         self.ensure_dirs()
 
     def ensure_dirs(self) -> None:
-        for d in (
+        dirs = [
             self.root,
             self.downloads_dir,
             self.uploads_dir,
             self.recordings_dir,
             self.states_dir,
-        ):
+        ]
+        if self.persist_state_file:
+            dirs.append(os.path.dirname(self.persist_state_file))
+        for d in dirs:
             os.makedirs(d, exist_ok=True)
 
     def resolve(self, raw_path: str, *, allow_root: bool = False) -> str:
@@ -115,6 +126,11 @@ class DataDirGuard:
                 raise APIError(
                     HTTPStatus.FORBIDDEN,
                     "禁止通过文件接口直接访问 /data/profile，请使用 /v1/browser/state 接口",
+                )
+            if self.persist_state_file and checked == self.persist_state_file:
+                raise APIError(
+                    HTTPStatus.FORBIDDEN,
+                    "禁止通过文件接口直接访问持久化状态镜像，请使用 /v1/browser/state 接口",
                 )
 
         real = os.path.realpath(candidate)
@@ -1022,7 +1038,12 @@ class BrowserStateManager:
                 except Exception:
                     pass
 
-    def export_state(self, filter_origins: list[str] | None = None) -> dict[str, Any]:
+    def export_state(
+        self,
+        filter_origins: list[str] | None = None,
+        *,
+        allow_offline_tabs: bool = True,
+    ) -> dict[str, Any]:
         with self._lock, CDPClient(self.cdp_http_url) as cdp:
             raw_cookies = cdp.call("Storage.getCookies").get("cookies") or []
             cookies = [format_cdp_cookie(c) for c in raw_cookies]
@@ -1078,7 +1099,7 @@ class BrowserStateManager:
                     need_temp_tab.append(origin)
 
             # 2. 未打开的 origin 统一复用单个 Fetch 拦截后台标签页离线读取
-            if need_temp_tab:
+            if need_temp_tab and allow_offline_tabs:
                 def read_missing(sid: str) -> None:
                     for origin in need_temp_tab:
                         try:
@@ -1209,6 +1230,218 @@ class BrowserStateManager:
 
 
 # ============================================================================
+# 浏览器持久化 storageState 实时守护（防非优雅强杀/微虚机 Pause+Stop 丢登录态）
+# ============================================================================
+
+
+class PersistentStateSyncManager:
+    """在 Chromium 启动后自动回补持久化 storageState，并周期性将变化后的 Cookies + localStorage 原子刷盘。"""
+
+    def __init__(
+        self,
+        browser_state: BrowserStateManager,
+        state_file: str,
+        interval_sec: float = 5.0,
+    ) -> None:
+        self.browser_state = browser_state
+        self.state_file = os.path.abspath(state_file) if state_file else ""
+        self.interval_sec = interval_sec
+        self._stop_evt = threading.Event()
+        self._wake_evt = threading.Event()
+        self._thread: threading.Thread | None = None
+        self._last_digest = ""
+        self._restored = False
+
+    def start(self) -> None:
+        if not self.state_file or self.interval_sec <= 0:
+            return
+        self._thread = threading.Thread(target=self._run, name="browser-state-sync", daemon=True)
+        self._thread.start()
+
+    def trigger_flush(self) -> None:
+        self._wake_evt.set()
+
+    def stop(self) -> None:
+        self._stop_evt.set()
+        self._wake_evt.set()
+        if self._thread and self._thread.is_alive():
+            self._thread.join(timeout=5.0)
+
+    def _wait_cdp_ready(self) -> bool:
+        version_url = self.browser_state.cdp_http_url.rstrip("/") + "/json/version"
+        while not self._stop_evt.is_set():
+            try:
+                with urllib.request.urlopen(version_url, timeout=1.5) as resp:
+                    if resp.status == 200:
+                        return True
+            except Exception:
+                pass
+            self._stop_evt.wait(0.5)
+        return False
+
+    def _restore_if_needed(self) -> None:
+        if self._restored:
+            return
+        self._restored = True
+        if not os.path.isfile(self.state_file):
+            return
+        try:
+            with open(self.state_file, "r", encoding="utf-8") as f:
+                saved = json.load(f)
+            if not isinstance(saved, dict):
+                return
+            saved_cookies = saved.get("cookies") or []
+            saved_origins = saved.get("origins") or []
+            if not saved_cookies and not saved_origins:
+                return
+            # 合并回补：保留 Chromium SQLite/LevelDB 中已经落盘的条目，补齐强杀前尚未刷入 SQLite WAL 的 Cookies 与 localStorage
+            current = self.browser_state.export_state(allow_offline_tabs=True)
+            cur_cookie_keys = {
+                (c.get("name"), c.get("domain"), c.get("path"))
+                for c in (current.get("cookies") or [])
+            }
+            missing_cookies = [
+                c
+                for c in saved_cookies
+                if (c.get("name"), c.get("domain"), c.get("path")) not in cur_cookie_keys
+            ]
+            cur_origins_map = {
+                o.get("origin"): {kv.get("name"): kv.get("value") for kv in (o.get("localStorage") or [])}
+                for o in (current.get("origins") or [])
+                if o.get("origin")
+            }
+            missing_origins = []
+            for entry in saved_origins:
+                origin = entry.get("origin")
+                if not origin:
+                    continue
+                existing_kv = cur_origins_map.get(origin) or {}
+                merged_kv = dict(existing_kv)
+                changed = False
+                for kv in entry.get("localStorage") or []:
+                    k, v = kv.get("name"), kv.get("value")
+                    if k is not None and v is not None and merged_kv.get(k) != v:
+                        merged_kv[k] = v
+                        changed = True
+                if changed:
+                    missing_origins.append(
+                        {
+                            "origin": origin,
+                            "localStorage": [{"name": k, "value": v} for k, v in sorted(merged_kv.items())],
+                        }
+                    )
+            if missing_cookies or missing_origins:
+                self.browser_state.import_state(
+                    {"cookies": missing_cookies, "origins": missing_origins},
+                    clear_existing=False,
+                )
+            canonical = json.dumps(saved, sort_keys=True, ensure_ascii=False).encode("utf-8")
+            self._last_digest = hashlib.sha256(canonical).hexdigest()
+        except Exception as exc:
+            print(f"[aibrowser-api] restore persisted browser state warning: {exc}", file=sys.stderr)
+
+    def flush_once(self, *, allow_offline_tabs: bool = False) -> None:
+        if not self.state_file:
+            return
+        state = self.browser_state.export_state(allow_offline_tabs=allow_offline_tabs)
+        # 若先前已有非空持久化状态，而当前刚启动/空白且未显式清空，不以全空快照覆盖非空文件
+        if (
+            not state.get("cookies")
+            and not state.get("origins")
+            and not self._last_digest
+            and os.path.isfile(self.state_file)
+        ):
+            return
+        canonical = json.dumps(state, sort_keys=True, ensure_ascii=False).encode("utf-8")
+        digest = hashlib.sha256(canonical).hexdigest()
+        if digest == self._last_digest:
+            return
+        parent = os.path.dirname(self.state_file)
+        os.makedirs(parent, exist_ok=True)
+        encoded = json.dumps(state, ensure_ascii=False, indent=2).encode("utf-8")
+        fd, tmp_path = tempfile.mkstemp(prefix=".persist-state-", dir=parent)
+        try:
+            os.fchmod(fd, 0o600)
+            with os.fdopen(fd, "wb") as f:
+                f.write(encoded)
+                f.flush()
+                os.fsync(f.fileno())
+            os.replace(tmp_path, self.state_file)
+            self._last_digest = digest
+        finally:
+            if os.path.exists(tmp_path):
+                try:
+                    os.unlink(tmp_path)
+                except OSError:
+                    pass
+
+    def _run(self) -> None:
+        if not self._wait_cdp_ready():
+            return
+        self._restore_if_needed()
+        while not self._stop_evt.is_set():
+            self._wake_evt.wait(self.interval_sec)
+            self._wake_evt.clear()
+            if self._stop_evt.is_set():
+                break
+            try:
+                # 周期热刷盘仅读取内存 Cookies 与当前打开页面的 localStorage（零建新 Tab、零闪烁），
+                # 已关闭标签页但之前捕获过的 origin 合并保留上次已落盘的 localStorage。
+                self._flush_live_merged()
+            except Exception:
+                pass
+        try:
+            self._flush_live_merged()
+        except Exception:
+            pass
+
+    def _flush_live_merged(self) -> None:
+        state = self.browser_state.export_state(allow_offline_tabs=False)
+        if os.path.isfile(self.state_file):
+            try:
+                with open(self.state_file, "r", encoding="utf-8") as f:
+                    prev = json.load(f)
+                live_origins = {o["origin"] for o in (state.get("origins") or []) if o.get("origin")}
+                tracked = self.browser_state._load_tracked_origins()
+                for old_o in (prev.get("origins") or []) if isinstance(prev, dict) else []:
+                    orig = old_o.get("origin")
+                    if orig and orig not in live_origins and orig in tracked and old_o.get("localStorage"):
+                        state["origins"].append(old_o)
+                state["origins"].sort(key=lambda x: x["origin"])
+            except Exception:
+                pass
+        if (
+            not state.get("cookies")
+            and not state.get("origins")
+            and not self._last_digest
+            and os.path.isfile(self.state_file)
+        ):
+            return
+        canonical = json.dumps(state, sort_keys=True, ensure_ascii=False).encode("utf-8")
+        digest = hashlib.sha256(canonical).hexdigest()
+        if digest == self._last_digest:
+            return
+        parent = os.path.dirname(self.state_file)
+        os.makedirs(parent, exist_ok=True)
+        encoded = json.dumps(state, ensure_ascii=False, indent=2).encode("utf-8")
+        fd, tmp_path = tempfile.mkstemp(prefix=".persist-state-", dir=parent)
+        try:
+            os.fchmod(fd, 0o600)
+            with os.fdopen(fd, "wb") as f:
+                f.write(encoded)
+                f.flush()
+                os.fsync(f.fileno())
+            os.replace(tmp_path, self.state_file)
+            self._last_digest = digest
+        finally:
+            if os.path.exists(tmp_path):
+                try:
+                    os.unlink(tmp_path)
+                except OSError:
+                    pass
+
+
+# ============================================================================
 # HTTP 路由处理器
 # ============================================================================
 
@@ -1225,8 +1458,15 @@ class AIBrowserAPIApp:
         record_input_format: str = "x11grab",
         profile_dir: str | None = None,
         downloads_dir: str | None = None,
+        persist_state_file: str | None = None,
+        state_sync_interval: float = 5.0,
     ) -> None:
-        self.guard = DataDirGuard(data_dir, profile_dir=profile_dir, downloads_dir=downloads_dir)
+        self.guard = DataDirGuard(
+            data_dir,
+            profile_dir=profile_dir,
+            downloads_dir=downloads_dir,
+            persist_state_file=persist_state_file,
+        )
         self.max_upload_bytes = max_upload_bytes
         self.recorder = RecordingManager(
             self.guard,
@@ -1234,6 +1474,11 @@ class AIBrowserAPIApp:
             input_format=record_input_format,
         )
         self.browser_state = BrowserStateManager(self.guard, cdp_http_url=cdp_url)
+        self.state_sync = PersistentStateSyncManager(
+            self.browser_state,
+            state_file=persist_state_file or "",
+            interval_sec=state_sync_interval,
+        )
 
 
 def make_handler(app: AIBrowserAPIApp) -> type[BaseHTTPRequestHandler]:
@@ -1328,6 +1573,7 @@ def make_handler(app: AIBrowserAPIApp) -> type[BaseHTTPRequestHandler]:
                     if method == "POST":
                         body = self._read_json_body()
                         count = app.browser_state.set_cookies(body.get("cookies"))
+                        app.state_sync.trigger_flush()
                         self._ok({"cookie_count": count})
                         return
                     if method == "DELETE":
@@ -1337,6 +1583,7 @@ def make_handler(app: AIBrowserAPIApp) -> type[BaseHTTPRequestHandler]:
                         url = body.get("url") or (query.get("url") or [None])[0]
                         path = body.get("path") or (query.get("path") or [None])[0]
                         app.browser_state.delete_cookies(name=name, domain=domain, url=url, path=path)
+                        app.state_sync.trigger_flush()
                         self._ok({"deleted": name or "*"})
                         return
 
@@ -1517,6 +1764,8 @@ def make_handler(app: AIBrowserAPIApp) -> type[BaseHTTPRequestHandler]:
                 full = os.path.join(target_dir, name)
                 real = os.path.realpath(full)
                 if real == app.guard.profile_dir or real.startswith(app.guard.profile_dir + os.sep):
+                    continue
+                if app.guard.persist_state_file and real == app.guard.persist_state_file:
                     continue
                 if real != app.guard.root and not real.startswith(app.guard.root + os.sep):
                     continue
@@ -1703,6 +1952,7 @@ def make_handler(app: AIBrowserAPIApp) -> type[BaseHTTPRequestHandler]:
                 )
 
             summary = app.browser_state.import_state(state_obj, clear_existing=clear_existing)
+            app.state_sync.trigger_flush()
             if raw_path:
                 summary["path"] = app.guard.resolve(str(raw_path))
             self._ok(summary)
@@ -1729,6 +1979,17 @@ def main() -> None:
     parser.add_argument("--data-dir", default=os.environ.get("WORKSPACE_DIR", "/workspace"), help="持久化数据目录")
     parser.add_argument("--profile-dir", default=os.environ.get("BROWSER_USER_DATA_DIR", ""), help="Chromium Profile 目录")
     parser.add_argument("--downloads-dir", default=os.environ.get("BROWSER_DOWNLOAD_DIR", ""), help="浏览器下载目录")
+    parser.add_argument(
+        "--persist-state-file",
+        default=os.environ.get("BROWSER_PERSIST_STATE_FILE", ""),
+        help="持久化 storageState 自动同步文件路径（为空则不开启周期热备份）",
+    )
+    parser.add_argument(
+        "--state-sync-interval",
+        type=float,
+        default=float(os.environ.get("BROWSER_STATE_SYNC_INTERVAL_SEC", "5") or "5"),
+        help="持久化 storageState 自动同步周期秒数（<=0 关闭）",
+    )
     parser.add_argument("--cdp-url", default=f"http://127.0.0.1:{os.environ.get('BROWSER_CDP_PORT', '9222')}", help="本机 Chromium CDP 地址")
     parser.add_argument(
         "--record-input-format",
@@ -1754,15 +2015,22 @@ def main() -> None:
         record_input_format=args.record_input_format,
         profile_dir=args.profile_dir or None,
         downloads_dir=args.downloads_dir or None,
+        persist_state_file=args.persist_state_file or None,
+        state_sync_interval=args.state_sync_interval,
     )
+    app.state_sync.start()
 
     server = ThreadingHTTPServer((args.host, args.port), make_handler(app))
     server.daemon_threads = True
 
     def handle_shutdown(signum: int, _frame: Any) -> None:
-        # 容器停止前先收尾正在录制的 MP4，保证文件有完整 moov 头可正常播放
+        # 容器停止前先收尾正在录制的 MP4 并刷盘最新浏览器状态
         try:
             app.recorder.stop()
+        except Exception:
+            pass
+        try:
+            app.state_sync.stop()
         except Exception:
             pass
         threading.Thread(target=server.shutdown, daemon=True).start()
@@ -1778,6 +2046,7 @@ def main() -> None:
         server.serve_forever()
     finally:
         app.recorder.stop()
+        app.state_sync.stop()
         server.server_close()
 
 

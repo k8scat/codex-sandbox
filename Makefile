@@ -36,6 +36,7 @@ smoke: build
 	    -e CODEX_WS_SECRET_ENV=CUSTOM_HOST_WS_SECRET \
 	    -e CUSTOM_HOST_WS_SECRET="$$secret" \
 	    -e SANDBOX_HOME_ALIASES=/home/gem \
+	    -e BROWSER_STATE_SYNC_INTERVAL_SEC=1 \
 	    -v $(NAME)-workspace:/workspace \
 	    $(IMAGE) >/dev/null; \
 	  for i in $$(seq 1 90); do \
@@ -91,10 +92,10 @@ smoke: build
 	done; \
 	if [ "$$recovered" -ne 1 ]; then echo "FAIL: Chromium 崩溃后未自愈"; docker logs $(NAME); exit 1; fi; \
 	echo "PASS  Chromium 崩溃后自动拉起"; \
-	echo "== 执行端到端校验（含自愈后的 Browser MCP 浏览与 Cookie 写入）"; \
+	echo "== 执行端到端校验（含自愈后的 Browser MCP 浏览、Cookie 与 localStorage 写入）"; \
 	run_smoke 0; \
-	echo "== 重建容器验证优雅停机刷盘、/workspace 与浏览器 Profile Cookie 持久化"; \
-	docker stop -t 20 $(NAME) >/dev/null; docker rm $(NAME) >/dev/null; start; \
+	echo "== 强制杀死容器 (docker rm -f，模拟微虚机/实例无信号强杀销毁) 后重建，验证 /workspace、Cookie 与 localStorage 完整持久化"; \
+	docker rm -f $(NAME) >/dev/null; start; \
 	run_smoke 1
 
 clean:

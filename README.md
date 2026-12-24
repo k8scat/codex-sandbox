@@ -127,6 +127,9 @@ docker run -d --name codex-sandbox-dev \
 | `BROWSER_MCP_TOOL_TIMEOUT_SEC` | `120` | Codex 调用 `browser` MCP 工具的超时时间（秒） |
 | `BROWSER_CDP_PORT` | `9222` | Chromium 本地 CDP 端口（仅绑定 `127.0.0.1`） |
 | `BROWSER_USER_DATA_DIR` | `/workspace/.browser/profile` | Chromium 持久化 Profile 目录 |
+| `BROWSER_CACHE_DIR` | `/tmp/codex-sandbox/chromium-cache` | Chromium 临时磁盘缓存目录（与持久化 Profile 分离，避免网络挂载卷高频缓存放大） |
+| `BROWSER_PERSIST_STATE_FILE` | `$(dirname $BROWSER_USER_DATA_DIR)/storage-state.json` | 浏览器 Cookies + `localStorage` 自动周期热备份与启动合并恢复镜像路径 |
+| `BROWSER_STATE_SYNC_INTERVAL_SEC` | `5` | 浏览器登录态周期热备份秒数（`<=0` 关闭；防止微虚机无信号强杀/休眠回收丢失未刷盘 SQLite WAL 的会话） |
 | `BROWSER_DOWNLOAD_DIR` | `/workspace/downloads` | 浏览器下载与 Browser MCP 默认输出目录 |
 | `SCREEN_WIDTH` / `SCREEN_HEIGHT` | `1440` / `900` | 虚拟屏幕与最大化浏览器窗口尺寸 |
 | `BROWSER_LANG` | `zh-CN` | 浏览器界面语言与 `Accept-Language` |
